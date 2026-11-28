@@ -3978,13 +3978,16 @@ simpleFeature('dailyquestion', {
   fields: [
     { k: 'enabled', label: 'Enabled', type: 'toggle', def: false }, { k: 'channel', label: 'Channel', type: 'channel' },
     { k: 'hour', label: 'Hour (UTC)', type: 'number', min: 0, max: 23, def: 9, unit: 'UTC' }, { k: 'ping_role', label: 'Ping role', type: 'role' },
+    { k: 'thread', label: 'Open a thread for answers', type: 'toggle', def: true },
   ],
 });
 async function postDailyQuestion(guild, s) {
   const ch = s.channel && guild.channels.cache.get(s.channel);
   if (!ch) return false;
   const q = pickPrompt(guild.id, 'dailyquestion', DAILYQ_BANK);
-  await ch.send({ content: s.ping_role ? `<@&${s.ping_role}>` : undefined, embeds: [embed(getConfig(guild.id), q).setTitle('Question of the day')], allowedMentions: { roles: s.ping_role ? [s.ping_role] : [] } });
+  const msg = await ch.send({ content: s.ping_role ? `<@&${s.ping_role}>` : undefined, embeds: [embed(getConfig(guild.id), q).setTitle('Question of the day')], allowedMentions: { roles: s.ping_role ? [s.ping_role] : [] } });
+  // A thread under the question, so answers stay together (needs the Create Public Threads permission; skipped quietly without it)
+  if (s.thread !== false) await msg.startThread({ name: clip(`Answers: ${String(q).replace(/\s+/g, ' ')}`, 100), autoArchiveDuration: 1440 }).catch(() => {});
   return true;
 }
 define({

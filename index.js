@@ -865,11 +865,14 @@ define({
 });
 
 const MAX_TIMEOUT = 28 * 864e5;
+const DEFAULT_MUTE = 36e5;       // /mute with no duration: 1 hour
+const DEFAULT_TEMPBAN = 864e5;   // /tempban with no duration: 1 day
 define({
   name: 'mute', description: 'Time out a member', category: 'Moderation', perm: P.ModerateMembers, botPerms: P.ModerateMembers, aliases: ['timeout'],
-  options: [opt('user', 'member', 'Member', true), opt('duration', 'duration', 'e.g. 10m, 2h, 1d (max 28d)', true),
+  options: [opt('user', 'member', 'Member', true), opt('duration', 'duration', 'e.g. 10m, 2h, 1d (default 1h, max 28d)'),
     opt('string', 'reason', 'Reason', false, { rest: true })],
   async run(ctx, a) {
+    a.duration = a.duration || DEFAULT_MUTE;
     if (a.duration > MAX_TIMEOUT) throw new UserError('Discord limits timeouts to 28 days.');
     const member = await requireMember(ctx, a.member);
     checkTarget(ctx, a.member, member);
@@ -946,9 +949,10 @@ define({
 });
 define({
   name: 'tempban', description: 'Ban a member for a set time', category: 'Moderation', perm: P.BanMembers, botPerms: P.BanMembers,
-  options: [opt('user', 'member', 'Member', true), opt('duration', 'duration', 'e.g. 12h, 3d, 2w', true),
+  options: [opt('user', 'member', 'Member', true), opt('duration', 'duration', 'e.g. 12h, 3d, 2w (default 1d)'),
     opt('string', 'reason', 'Reason', false, { rest: true })],
   async run(ctx, a) {
+    a.duration = a.duration || DEFAULT_TEMPBAN;
     const c = await banFlow(ctx, a, { type: 'tempban', expires: Date.now() + a.duration });
     await ctx.ok(`**${a.member.username}** is banned for ${fmtDuration(a.duration)}. Case #${c.num}.`);
   },

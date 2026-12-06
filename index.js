@@ -3232,6 +3232,7 @@ simpleFeature('staff', {
     { k: 'announce_channel', label: 'Announcements channel', type: 'channel' },
     { k: 'announce_ping', label: 'Announcement ping', type: 'role' },
     { k: 'leave_channel', label: 'Leave requests channel', type: 'channel' },
+    { k: 'leave_ping', label: 'Leave approvers (pinged)', type: 'role' },
     { k: 'report_channel', label: 'Reports channel', type: 'channel' },
     { k: 'log_channel', label: 'Staff log channel', type: 'channel' },
     { k: 'activity', label: 'Activity tracking', type: 'toggle', def: true },
@@ -3320,8 +3321,8 @@ route('lv', async (i, p) => {
     const reason = i.fields.getTextInputValue('reason').trim();
     const r = db.prepare('INSERT INTO leaves (guild_id, user_id, reason, end_at, created_at) VALUES (?,?,?,?,?)').run(g.id, i.user.id, reason, end, Date.now());
     const id = Number(r.lastInsertRowid);
-    await ch.send({ embeds: [embed(getConfig(g.id)).setTitle('Leave request').setDescription(`<@${i.user.id}> · until ${ts(end, 'f')}\n\n${clip(reason, 1000)}`)],
-      components: [actionRow(button(`lv:ok:${id}`, 'Approve', ButtonStyle.Success), button(`lv:no:${id}`, 'Deny', ButtonStyle.Danger))], allowedMentions: { parse: [] } });
+    await ch.send({ content: s.leave_ping ? `<@&${s.leave_ping}>` : undefined, embeds: [embed(getConfig(g.id)).setTitle('Leave request').setDescription(`<@${i.user.id}> · until ${ts(end, 'f')}\n\n${clip(reason, 1000)}`)],
+      components: [actionRow(button(`lv:ok:${id}`, 'Approve', ButtonStyle.Success), button(`lv:no:${id}`, 'Deny', ButtonStyle.Danger))], allowedMentions: { roles: s.leave_ping ? [s.leave_ping] : [] } });
     return i.reply({ embeds: [embed(getConfig(g.id), 'Your leave request was sent for review.')], flags: MessageFlags.Ephemeral });
   }
   if (p[1] === 'ann') {
@@ -3334,7 +3335,7 @@ route('lv', async (i, p) => {
     await ch.send({ content: s.announce_ping ? `<@&${s.announce_ping}>` : undefined, embeds: [e], allowedMentions: { roles: s.announce_ping ? [s.announce_ping] : [] } });
     return i.reply({ embeds: [embed(getConfig(g.id), `Announcement posted in <#${ch.id}>.`)], flags: MessageFlags.Ephemeral });
   }
-  if (!i.memberPermissions.has(P.ManageRoles) && !i.memberPermissions.has(P.ManageGuild)) throw new UserError('You cannot review leave requests.');
+  if (!i.memberPermissions.has(P.ManageRoles) && !i.memberPermissions.has(P.ManageGuild) && !(s.leave_ping && i.member.roles.cache.has(s.leave_ping))) throw new UserError('You cannot review leave requests.');
   const lv = db.prepare('SELECT * FROM leaves WHERE id = ? AND guild_id = ?').get(Number(p[2]), g.id);
   if (!lv || lv.status !== 'pending') throw new UserError('This request was already handled.');
   const ok = p[1] === 'ok';
@@ -3348,6 +3349,71 @@ route('lv', async (i, p) => {
   if (user) user.send({ embeds: [embed(getConfig(g.id), `Your leave request in ${g.name} was ${ok ? 'approved' : 'denied'}.`)] }).catch(() => {});
   await i.update({ embeds: [embed(getConfig(g.id)).setTitle('Leave request').setDescription(`<@${lv.user_id}> · until ${ts(lv.end_at, 'f')}\n\n${clip(lv.reason, 1000)}`)
     .setFooter({ text: `${FOOTER} · ${ok ? 'Approved' : 'Denied'} by ${i.user.username}` })], components: [] });
+});
+// Leave requests written as a message in the leave requests channel, for example:
+//   Duration: 5 Weeks
+//   Reason: Going on a vacation
+//   Expected Return: 27th December
+// The bot reads it, pings the approvers with Approve / Decline buttons, or approves it straight away for high ranks.
+const LEAVE_MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+function leaveField(text, name) {
+  const m = String(text).match(new RegExp('(?:^|\\n)\\s*\\**\\s*' + name + '\\s*\\**\\s*[:\\-]\\s*\\**\\s*([\\s\\S]*?)(?=\\n\\s*\\**\\s*(?:duration|reason|expected return|return date|returning)\\s*\\**\\s*[:\\-]|$)', 'i'));
+  return m ? m[1].replace(/\*+$/g, '').trim() : '';
+}
+function leaveLength(text) {
+  const UNIT = { minute: 6e4, min: 6e4, hour: 36e5, hr: 36e5, day: 864e5, week: 6048e5, wk: 6048e5, month: 30 * 864e5, year: 365 * 864e5 };
+  let total = 0, found = false;
+  for (const m of String(text).matchAll(/(\d+(?:\.\d+)?)\s*(minute|min|hour|hr|day|week|wk|month|year)s?\b/gi)) { total += Number(m[1]) * UNIT[m[2].toLowerCase()]; found = true; }
+  return found ? total : null;
+}
+function leaveReturnDate(text) {
+  const t = String(text).trim(), when = parseWhen(t);
+  if (when) return when;
+  let iso = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (iso) { const v = Date.UTC(+iso[1], +iso[2] - 1, +iso[3]); return Number.isNaN(v) ? null : v; }
+  let d, mon, y, m = t.match(/(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]{3,9})\.?(?:,?\s*(\d{4}))?/i);
+  if (m) { d = +m[1]; mon = m[2]; y = m[3]; } else {
+    m = t.match(/([a-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?/i);
+    if (m) { mon = m[1]; d = +m[2]; y = m[3]; }
+  }
+  if (!m) return null;
+  const mi = LEAVE_MONTHS.findIndex((x) => x.startsWith(mon.toLowerCase().slice(0, 3)));
+  if (mi < 0 || d < 1 || d > 31) return null;
+  const year = y ? +y : new Date().getUTCFullYear();
+  let v = Date.UTC(year, mi, d);
+  if (!y && v <= Date.now()) v = Date.UTC(year + 1, mi, d);
+  return v;
+}
+onMessage(async (m) => {
+  const g = m.guild, s = staffSet(g.id);
+  if (!s.leave_channel || m.channelId !== s.leave_channel || !m.member) return false;
+  const reason = leaveField(m.content, 'reason'), dur = leaveField(m.content, 'duration'), back = leaveField(m.content, '(?:expected return|return date|returning)');
+  if (!reason || !(dur || back)) return false; // ordinary chat in the channel is left alone
+  const fail = (text) => m.reply({ embeds: [failEmbed(text)], allowedMentions: { repliedUser: false } }).catch(() => {});
+  if ((s.hierarchy || []).length && !s.hierarchy.some((id) => m.member.roles.cache.has(id))) { await fail('Only staff can request leave.'); return false; }
+  let end = back ? leaveReturnDate(back) : null;
+  if (!end && dur) { const len = leaveLength(dur); if (len) end = Date.now() + len; }
+  if (!end || end <= Date.now()) { await fail('I could not read the dates. Write it like this:\nDuration: 5 weeks\nReason: Going on a vacation\nExpected Return: 27th December'); return false; }
+  if (end - Date.now() > 90 * 864e5) { await fail('Leave can be at most 90 days.'); return false; }
+  if (db.prepare("SELECT 1 FROM leaves WHERE guild_id = ? AND user_id = ? AND status IN ('pending','approved')").get(g.id, m.author.id)) { await fail('You already have a leave request pending or active.'); return false; }
+  const auto = !!perksOf(g.id, m.member); // high ranks do not need approval
+  const r = db.prepare('INSERT INTO leaves (guild_id, user_id, reason, end_at, status, reviewer_id, created_at) VALUES (?,?,?,?,?,?,?)').run(g.id, m.author.id, reason, end, auto ? 'approved' : 'pending', auto ? 'auto' : null, Date.now());
+  const id = Number(r.lastInsertRowid);
+  const e = embed(getConfig(g.id)).setTitle('Leave request').setDescription(`<@${m.author.id}> · back ${ts(end, 'D')}`)
+    .addFields({ name: 'Duration', value: clip(dur || 'Not given', 200), inline: true }, { name: 'Expected return', value: ts(end, 'D'), inline: true }, { name: 'Reason', value: clip(reason, 1000) });
+  if (auto) {
+    if (s.leave_role) await m.member.roles.add(s.leave_role, 'Leave approved automatically (high rank)').catch(() => {});
+    addRecord(g.id, m.author.id, 'leave', `${clip(reason, 200)} · until ${new Date(end).toISOString().slice(0, 10)}`, m.author.id);
+    e.setFooter({ text: `${FOOTER} · Approved automatically (high rank)` });
+    await m.reply({ embeds: [e], allowedMentions: { parse: [] } }).catch(() => {});
+    return false;
+  }
+  await m.reply({
+    content: s.leave_ping ? `<@&${s.leave_ping}>` : undefined, embeds: [e],
+    components: [actionRow(button(`lv:ok:${id}`, 'Approve', ButtonStyle.Success), button(`lv:no:${id}`, 'Decline', ButtonStyle.Danger))],
+    allowedMentions: { roles: s.leave_ping ? [s.leave_ping] : [], repliedUser: false },
+  }).catch(() => {});
+  return false;
 });
 onTick(async () => {
   const due = db.prepare("SELECT * FROM leaves WHERE status = 'approved' AND end_at <= ?").all(Date.now());

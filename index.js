@@ -4393,6 +4393,113 @@ async function toggleRole(member, roleId, want) {
   if (!want && has) await member.roles.remove(roleId, 'Role menu');
   return { role, added: want && !has, removed: !want && has };
 }
+/* ---- Drop-down pings: one short post with a drop-down where members pick which pings they want ---- */
+// Single: members hold only one of the roles at a time (picking a new one swaps it). Multiple: any number of them.
+const DROPDOWN_TEXT = {
+  multiple: "Pick the pings you want. You only get pinged for what you choose, so you won't be pinged for everything. You can change this any time.",
+  single: "Pick the ping you want. You only get pinged for the one you choose, so you won't be pinged for everything. You can change this any time.",
+};
+const ddSet = (gid) => getSetting(gid, 'dropdown', {});
+const ddMode = (s) => (s.mode === 'single' ? 'single' : 'multiple');
+const ddRoles = (guild) => (ddSet(guild.id).roles || []).map((id) => guild.roles.cache.get(id)).filter(Boolean);
+function ddMessage(guild) {
+  const s = ddSet(guild.id), roles = ddRoles(guild), mode = ddMode(s);
+  const e = embed(getConfig(guild.id), s.text || DROPDOWN_TEXT[mode]).setTitle(s.title || (mode === 'single' ? 'Choose your ping' : 'Choose your pings'));
+  const menu = new StringSelectMenuBuilder().setCustomId('dd:s').setPlaceholder(mode === 'single' ? 'Choose your ping' : 'Choose your pings')
+    .setMinValues(0).setMaxValues(mode === 'single' ? 1 : roles.length)
+    .addOptions(roles.map((r) => ({ label: clip(r.name, 100), value: r.id })));
+  return { embeds: [e], components: [actionRow(menu)] };
+}
+async function ddRemovePost(guild, s) {
+  if (s.channel_id && s.message_id) { const ch = guild.channels.cache.get(s.channel_id); if (ch) await ch.messages.delete(s.message_id).catch(() => {}); }
+}
+async function ddPublish(guild, ch) {
+  if (!ddRoles(guild).length) throw new UserError('Choose at least one role first.');
+  assertCanPost(guild, ch);
+  const s = ddSet(guild.id), msg = await ch.send(ddMessage(guild));
+  await ddRemovePost(guild, s);
+  putSetting(guild.id, 'dropdown', { ...s, channel_id: ch.id, message_id: msg.id });
+}
+async function ddRefresh(guild) {
+  const s = ddSet(guild.id);
+  if (!s.channel_id || !s.message_id) return;
+  const ch = guild.channels.cache.get(s.channel_id), msg = ch ? await ch.messages.fetch(s.message_id).catch(() => null) : null;
+  if (!msg) return;
+  if (!ddRoles(guild).length) { msg.delete().catch(() => {}); putSetting(guild.id, 'dropdown', { ...s, channel_id: null, message_id: null }); return; }
+  await msg.edit(ddMessage(guild)).catch(() => {});
+}
+function ddPanel(guild, viewer) {
+  const s = ddSet(guild.id), roles = ddRoles(guild), mode = ddMode(s);
+  const e = panelEmbed(guild, 'Setup · Drop-down').setDescription('One short post with a drop-down. Members pick the pings they want and get those roles, so nobody is pinged for everything.').addFields(
+    { name: 'Mode', value: mode === 'single' ? 'Single · one role at a time' : 'Multiple · any number of roles', inline: true },
+    { name: 'Posted in', value: s.message_id ? `<#${s.channel_id}>` : 'Not posted', inline: true },
+    { name: 'Roles', value: roles.length ? roles.map((r) => `<@&${r.id}>`).join(' ') : 'None yet. Choose them below.' },
+    { name: 'Message', value: clip(s.text || DROPDOWN_TEXT[mode], 400) },
+  );
+  const menu = new RoleSelectMenuBuilder().setCustomId(sid(viewer, 'dropdown', 'roles')).setPlaceholder('Choose the roles members can pick (up to 25)').setMinValues(0).setMaxValues(25);
+  if (roles.length) menu.setDefaultRoles(...roles.map((r) => r.id));
+  return { embeds: [e], components: [
+    actionRow(menu),
+    actionRow(channelSelect(sid(viewer, 'dropdown', 'post'), 'Post the drop-down in a channel')),
+    actionRow(button(sid(viewer, 'dropdown', 'mode'), mode === 'single' ? 'Mode: Single' : 'Mode: Multiple', ButtonStyle.Primary),
+      button(sid(viewer, 'dropdown', 'edit'), 'Edit message'), button(sid(viewer, 'dropdown', 'del'), 'Remove post', ButtonStyle.Danger, !s.message_id), backButton(viewer)),
+  ] };
+}
+registerFeature('dropdown', {
+  desc: 'A drop-down where members pick which pings they want',
+  status: (gid) => { const s = ddSet(gid), n = (s.roles || []).length; return n ? `${n} role${n === 1 ? '' : 's'} · ${ddMode(s)}${s.message_id ? '' : ' · not posted'}` : 'None'; },
+  render: (guild, viewer) => ddPanel(guild, viewer),
+  async onComponent(i, action) {
+    const g = i.guild, v = i.user.id, s = ddSet(g.id);
+    switch (action) {
+      case 'roles': {
+        const ok = [];
+        for (const id of i.values) {
+          const r = g.roles.cache.get(id);
+          if (!r || r.managed || r.id === g.id) continue;
+          if (r.position >= g.members.me.roles.highest.position) throw new UserError(`${r.name} is above my highest role, so I could not give it out. Move my role higher first.`);
+          ok.push(id);
+        }
+        putSetting(g.id, 'dropdown', { ...s, roles: ok });
+        await ddRefresh(g);
+        return i.update(ddPanel(g, v));
+      }
+      case 'mode':
+        putSetting(g.id, 'dropdown', { ...s, mode: ddMode(s) === 'single' ? 'multiple' : 'single' });
+        await ddRefresh(g);
+        return i.update(ddPanel(g, v));
+      case 'post': await ddPublish(g, g.channels.cache.get(i.values[0])); return i.update(ddPanel(g, v));
+      case 'edit': return i.showModal(makeModal(mid(v, 'dropdown', 'edit'), 'Drop-down message', [
+        textInput('title', 'Heading', { required: true, max: 100, value: s.title || (ddMode(s) === 'single' ? 'Choose your ping' : 'Choose your pings') }),
+        textInput('text', 'Text', { long: true, required: true, max: 500, value: s.text || DROPDOWN_TEXT[ddMode(s)] })]));
+      case 'del':
+        await ddRemovePost(g, s);
+        putSetting(g.id, 'dropdown', { ...s, channel_id: null, message_id: null });
+        return i.update(ddPanel(g, v));
+      default: return undefined;
+    }
+  },
+  async onModal(i, action) {
+    const g = i.guild, v = i.user.id, f = (k) => i.fields.getTextInputValue(k).trim();
+    if (action === 'edit') {
+      putSetting(g.id, 'dropdown', { ...ddSet(g.id), title: f('title'), text: f('text') });
+      await ddRefresh(g);
+    }
+    return respond(i, ddPanel(g, v));
+  },
+});
+route('dd', async (i) => {
+  const g = i.guild, roles = ddRoles(g), mode = ddMode(ddSet(g.id));
+  if (!roles.length) throw new UserError('This drop-down is not set up any more.');
+  await i.deferReply({ flags: MessageFlags.Ephemeral });
+  const chosen = new Set(mode === 'single' ? i.values.slice(0, 1) : i.values), failed = [];
+  for (const r of roles) { await toggleRole(i.member, r.id, chosen.has(r.id)).catch(() => failed.push(r.name)); }
+  const names = roles.filter((r) => chosen.has(r.id)).map((r) => `**${r.name}**`);
+  let text = names.length ? `You'll be pinged for ${names.join(', ')}.` : "You won't be pinged for any of these.";
+  if (failed.length) text += `\nI could not change: ${failed.join(', ')}.`;
+  await i.editReply({ embeds: [embed(getConfig(g.id), text)] });
+});
+
 route('rm', async (i, p) => {
   const m = getMenu(Number(p[2]), i.guild.id);
   if (!m) throw new UserError('This menu no longer exists.');
